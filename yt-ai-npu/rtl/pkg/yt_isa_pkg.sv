@@ -80,6 +80,7 @@ package yt_isa_pkg;
     // =========================================================================
     // GEMM Loop-Offset Immediate Bits (instr.imm[15:13])
     // =========================================================================
+    // yt_gemm_engine only uses [12:0] of imm, and top 3 bits are free for yt_ucode_decode.sv to auto increment src1_base and dst_base
     parameter int GEMM_IMM_DST_LOOP64  = 13; // Add active_loop_idx * 64 to cmd_dst
     parameter int GEMM_IMM_SRC1_LOOP64 = 14; // Add active_loop_idx * 64 to cmd_src1
     parameter int GEMM_IMM_LOOP_SEL_L1 = 15; // 0: active_loop_idx = L0, 1: active_loop_idx = L1
@@ -144,3 +145,53 @@ package yt_isa_pkg;
 endpackage
 
 `endif
+
+// MSB (bit 127)                                                                       LSB (bit 0)
+// +------------+------------+------------+------------+-----------+-----------+-----------+-------+--------+
+// |    imm     |     K      |     N      |     M      | src1_base | src0_base | dst_base  | flags | opcode |
+// | [127:112]  |  [111:96]  |  [95:80]   |  [79:64]   |  [63:48]  |  [47:32]  |  [31:16]  | [15:8]| [7:0]  |
+// |  16 bits   |  16 bits   |  16 bits   |  16 bits   |  16 bits  |  16 bits  |  16 bits  | 8 bits| 8 bits |
+// +------------+------------+------------+------------+-----------+-----------+-----------+-------+--------+
+// \________________________/\________________________/\_______________________/\___________________________/
+//    WR_DATA3 (0x5C)           WR_DATA2 (0x58)            WR_DATA1 (0x54)             WR_DATA0 (0x50)
+//    [127:96] (32b)            [95:64] (32b)              [63:32] (32b)               [31:0] (32b)
+
+
+
+// OP_GEMM
+// imm [15:0]:
+//   15       14          13        12    8   7       0
+// +-----+-----------+----------+-----------+-----------+
+// | L1  | SRC1_L64  | DST_L64  | shift (5b)| mult (8b) |
+// +-----+-----------+----------+-----------+-----------+
+
+// K         : Inner matrix dim (e.g. 512)
+// N         : Output columns   (e.g. 64)
+// M         : Output rows      (e.g. 1)
+// src1_base : PARAM_SRAM bias base (when BIAS_EN=1)
+// src0_base : ACT_SRAM input A base
+// dst_base  : ACT_SRAM output C base
+
+// flags [7:0]:
+//    7       6       5       4       3       2       1       0
+// +-------+-------+-------+-------+-------+-------+-------+-------+
+// |ATTN_  |ATTN_  |KV_    |PING   |ACCUM- |RE-    |BIAS_  |TRANS- |
+// |CTX    |SCORE  |PACK*  |PONG_B |ULATE  |QUANT  |EN     |POSE_B |
+// +-------+-------+-------+-------+-------+-------+-------+-------+
+//                                                 (*unused in RTL)
+
+// OP_DMA_LOAD
+// imm       : Loop stride in KB (e.g. 96 = 96 KB, 32 = 32 KB)
+// K         : Upper 16 bits of static DDR offset together = 32-bit
+// src1_base : Lower 16 bits of static DDR offset {K, src1_base}
+// N         : Transfer length in bytes (e.g. 32768)
+// M         : (Unused)
+// src0_base : (Unused for load; source ACT_SRAM addr for OP_DMA_STORE)
+// dst_base  : Destination on-chip SRAM base address
+
+// flags [7:0]:
+//    7     6   5    4   3   2    1   0
+// +-----+---------+-----------+---------+
+// | DYN |  loop   |    DDR    |  SRAM   |
+// | IDX |  mode   |  region   | target  |
+// +-----+---------+-----------+---------+
