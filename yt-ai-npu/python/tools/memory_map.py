@@ -56,7 +56,7 @@ PARAM_PROJ_BIAS = 0x0400  # 512w INT32
 PARAM_FC_BIAS   = 0x0600  # 512w INT32 (per FFN 512-slice)
 
 # =============================================================================
-# External DDR Memory Map Base Offsets (64-Byte Aligned)
+# External DDR Memory Map Base Offsets (64-Byte Aligned) 64 MB
 # =============================================================================
 DDR_OFFSET_WTE    = 0x0000_0000  # [50304, 512] INT8 = 25,755,648 B (0x0189_0000)
 DDR_OFFSET_WPE    = 0x0189_0000  # [512, 512]   INT8 =    262,144 B (0x0004_0000)
@@ -81,7 +81,7 @@ BLK_OFF_WPROJ     = 0x0020_6000  # 1,048,576 B (4 slices x [512, 512] INT8, K-sl
 WEIGHT_BIN_BYTES  = DDR_OFFSET_LNF + 0x1000  # 51,384,320 bytes (~49.0 MB)
 
 # =============================================================================
-# AXI4-Lite Register Offsets
+# AXI4-Lite Register Offsets (Memory Mapped IO offsets)
 # =============================================================================
 REG_CTRL           = 0x00
 REG_STATUS         = 0x04
@@ -130,26 +130,34 @@ OP_LOOP_END     = 0x0F
 OP_END          = 0xFF
 
 # GEMM Flags
-FLAG_TRANSPOSE_B = (1 << 0)
-FLAG_BIAS_EN     = (1 << 1)
-FLAG_REQUANT     = (1 << 2)
-FLAG_ACCUMULATE  = (1 << 3)
-FLAG_PINGPONG_B  = (1 << 4)
-FLAG_KV_PACK     = (1 << 5)
-FLAG_ATTN_SCORE  = (1 << 6)
-FLAG_ATTN_CTX    = (1 << 7)
+# (1 << N) means to turn on bit N and combine multiple switches via bitwise OR
+FLAG_TRANSPOSE_B = (1 << 0) # Weight Matrix B is stored transposed so each output row is contiguous in memory
+FLAG_BIAS_EN     = (1 << 1) # add INT32 bias vector from PARAM_SRAM
+FLAG_REQUANT     = (1 << 2) # Scale the INT32 result down to INT16 Q7.8
+FLAG_ACCUMULATE  = (1 << 3) # Add the result onto whatever is already in ACT_SRAM[dst]
+FLAG_PINGPONG_B  = (1 << 4) # Read weights from WGT_SRAM Bank1 instead of Bank0
+FLAG_KV_PACK     = (1 << 5) # For packing output to Q4.3 INT8
+FLAG_ATTN_SCORE  = (1 << 6) # Special attention-score scaling (>>> 6)
+FLAG_ATTN_CTX    = (1 << 7) # Special attention-context scaling (>>> 10)
 
 # GEMM Immediate Loop-Offset Bits (imm[15:13])
-GEMM_IMM_DST_LOOP64  = (1 << 13)
-GEMM_IMM_SRC1_LOOP64 = (1 << 14)
-GEMM_IMM_LOOP_SEL_L1 = (1 << 15)
+# how to shift addresses in harware loop
+# walks through on-chip SRAM so math engine reads the right 64 biases and writes the right 64 outputs for that chunk
+# UCODE_SRAM only holds 1024 instructions, so NPU uses hardware loops.
+GEMM_IMM_DST_LOOP64  = (1 << 13) # Automatically add loop_idx * 64 to dst_base (writes 0 to 0..63 and 1 to 64..127)
+GEMM_IMM_SRC1_LOOP64 = (1 << 14) # Automatically add loop_idx * 64 to src1_base (steps through bias vectors)
+GEMM_IMM_LOOP_SEL_L1 = (1 << 15) # 0 = use outer loop counter L0, 1 = use inner loop counter L1
 
 # DMA Flags
+# When we do matrix multiply, if we have really large matrices, we need a way to access all elements of the matrices. 
+# This means we need iterate the weights from external DDR. That's why we have this section.
+# which on-chip SRAM to access
 DMA_TGT_WGT0  = 0
 DMA_TGT_WGT1  = 1
 DMA_TGT_PARAM = 2
 DMA_TGT_ACT   = 3
 
+# Which DDR region to access
 DMA_REG_WTE   = 0
 DMA_REG_WPE   = 1
 DMA_REG_BLOCK = 2
@@ -157,6 +165,7 @@ DMA_REG_LNF   = 3
 DMA_REG_KV    = 4
 DMA_REG_OUT   = 5
 
+# Whether to add a loop offset to the DDR address for nested 256 KB FFN slices + 32 KB tiles
 DMA_LOOP_NONE       = 0
 DMA_LOOP_L0         = 1
 DMA_LOOP_L1         = 2
@@ -164,6 +173,7 @@ DMA_LOOP_L0_256K_L1 = 3
 FLAG_DMA_DYN_INDEX  = (1 << 7)
 
 # VEC Flags
+# Pick math operation
 VEC_OP_ADD         = 0
 VEC_OP_MUL         = 1
 VEC_OP_SCALE_SHIFT = 2
@@ -179,6 +189,7 @@ FLAG_TOPK_RESET           = (1 << 0)
 FLAG_TOPK_LOOP_L0         = (1 << 1)
 
 
+# packs 4 DMA options
 def make_dma_flags(
     tgt: int,
     region: int,
@@ -190,7 +201,7 @@ def make_dma_flags(
         flags |= FLAG_DMA_DYN_INDEX
     return flags & 0xFF
 
-
+# Packs GEMM requantization scale and 3 loop offset toggles into 16 bit imm integer
 def make_gemm_imm(
     mult_u8: int = 0,
     shift: int = 0,
@@ -221,6 +232,7 @@ class UcodeInstr:
     imm: int = 0
     comment: str = ""
 
+    # UcodeInstr.to_u128() assembles all 9 fields into 128 bit integer
     def to_u128(self) -> int:
         return (
             (self.opcode & 0xFF)
@@ -234,6 +246,7 @@ class UcodeInstr:
             | ((self.imm & 0xFFFF) << 112)
         )
 
+    # slices into 4 32 bit integers so instructions can be written across AXI4-Lite registers
     def to_words32(self) -> tuple[int, int, int, int]:
         v = self.to_u128()
         return (
@@ -243,6 +256,7 @@ class UcodeInstr:
             (v >> 96) & 0xFFFF_FFFF,
         )
 
+    # Opposite of above function (used in tests to verify lossless pack/unpacked round-trips)
     @staticmethod
     def from_u128(raw: int) -> "UcodeInstr":
         return UcodeInstr(
@@ -257,7 +271,7 @@ class UcodeInstr:
             imm=(raw >> 112) & 0xFFFF,
         )
 
-
+# Computes the 32-bit DDR byte address of a token's 64-byte Key or Value vector
 def kv_cache_ddr_addr(
     ddr_base_kv: int,
     layer_id: int,

@@ -6,6 +6,10 @@ Matches `yt_npu_pkg.sv`, `yt_sfu_exp.sv`, `yt_sfu_recip.sv`, `yt_sfu_rsqrt.sv`,
 to the exact bit (ZERO lookup tables, ZERO floating-point, ZERO dividers!).
 """
 
+# =============================================================================
+# This file is to prove the NPU's math shortcuts are accurate
+# =============================================================================
+
 from __future__ import annotations
 import math
 import numpy as np
@@ -14,19 +18,22 @@ import numpy as np
 # =============================================================================
 # Fixed-Point Helper Functions (`yt_npu_pkg.sv`)
 # =============================================================================
+
+# Clamps numbers that grow too big or too small so they fit 8-bit 
 def saturate_i8_arr(x: np.ndarray) -> np.ndarray:
     return np.clip(x, -128, 127).astype(np.int8)
 
-
+# Clamps numbers that grow too big or too small so they fit 16-bit
 def saturate_i16_arr(x: np.ndarray) -> np.ndarray:
     return np.clip(x, -32768, 32767).astype(np.int16)
 
-
+# shrinks 16-bit memory values down to 8-bit values to save space in KV-cache
 def pack_kv_q43(val_q78: np.ndarray) -> np.ndarray:
     shifted = (val_q78.astype(np.int64) + 16) >> 5
     return saturate_i8_arr(shifted)
 
-
+# After multiplying matrices, sums are huge 32 bit integers. 
+# Adds the bias, scales by small integer, rounds, and shrinks the result back down to Q7.8
 def requantize_q78(
     acc_i32: np.ndarray,
     bias_i32: np.ndarray | None,
@@ -46,6 +53,10 @@ def requantize_q78(
 # =============================================================================
 # Algebraic SFU 1: Base-2 Horner Polynomial Exponential (`yt_sfu_exp.sv`)
 # =============================================================================
+
+# calculates e^-d using clever trick. Convert base-e to base-2 and using 3 step polynomial for leftover fraction.
+# e^-d guarentees output is always between 0 and 1. Used in softmax, GELU, and Top-K sampling.
+# using Horner method since each stage is a simple MAC, where you can chain fixed point 
 def sfu_exp_q15(d_q78: np.ndarray) -> np.ndarray:
     """Computes exp(-d) in Q0.15 [0..32767] for unsigned Q7.8 input d_q78 (ZERO LUTs!)."""
     d = np.clip(np.asarray(d_q78, dtype=np.int64), 0, 4095)
@@ -63,6 +74,10 @@ def sfu_exp_q15(d_q78: np.ndarray) -> np.ndarray:
 # =============================================================================
 # Algebraic SFU 2: Minimax + 2x Newton-Raphson Reciprocal (`yt_sfu_recip.sv`)
 # =============================================================================
+
+# computes 1/m without a divider (which is expensive) via Newton-Raphson. 
+# Computes initial linear guess (46260 - m * slope) and refines it with 2 iterations
+# of the algorithm (y n+1 = yn(2 - m * yn))
 def sfu_recip_q14(m_u16: np.ndarray) -> np.ndarray:
     """Computes round((1.0 / m_real) * 16384) for m_u16 in [32768..65535] (ZERO LUTs!)."""
     m = np.maximum(np.asarray(m_u16, dtype=np.int64), 32768)
@@ -76,6 +91,9 @@ def sfu_recip_q14(m_u16: np.ndarray) -> np.ndarray:
 # =============================================================================
 # Algebraic SFU 3: Piecewise Seed + 2x Coupled NR RSQRT (`yt_sfu_rsqrt.sv`)
 # =============================================================================
+
+# computes 1/ sqrt(m) without a divider or square root unit using 2-piece straight-line guess and 2
+# refinement steps.
 def sfu_rsqrt_q14(m_u16: np.ndarray) -> np.ndarray:
     """Computes round((1.0 / sqrt(m_real)) * 16384) for m_u16 in [16384..65535] (ZERO LUTs!)."""
     m = np.maximum(np.asarray(m_u16, dtype=np.int64), 16384)
@@ -92,6 +110,15 @@ def sfu_rsqrt_q14(m_u16: np.ndarray) -> np.ndarray:
 # =============================================================================
 # Engine 2: LUT-Free Divider-Free Q7.8 LayerNorm (`yt_layernorm_engine.sv`)
 # =============================================================================
+
+# Normalizes each row of numbers so they stay well behaved. 
+# average via >> log2_n intead of dividing by 512
+# computes variance
+# shifts the variance into a standard range
+# calls sfu_rsqrt_q14 and applies gamma and beta
+
+# mimicks Count Leading Zeros (CLZ) circuit to normalize the variance into
+# the valid input range, computes 1/sqrt(var), and scales with gamma and beta
 def clz_rsqrt_q12(var_q16: int) -> int:
     v8 = (max(0, int(var_q16)) + 1) << 8
     k = 16
@@ -111,7 +138,7 @@ def clz_rsqrt_q12(var_q16: int) -> int:
     raw_inv = (rsqrt_val << 6) >> k
     return min(raw_inv, 0x0F_FFFF)
 
-
+# applies optional causal attention mask, subracts row_max for stability, etc
 def hw_layernorm_q78(
     x_q78: np.ndarray,
     gamma_q4_12: np.ndarray,
@@ -192,6 +219,8 @@ def hw_softmax_q15(
 # =============================================================================
 # Engine 3: LUT-Free Analytic GPT-2 Q7.8 GELU (`yt_gelu_engine.sv`)
 # =============================================================================
+
+# Smoothly shapes neural activations via GPT-2 GELU approx.
 def hw_gelu_q78(x_q78: np.ndarray, fast_quad_mode: bool = False) -> np.ndarray:
     x = x_q78.astype(np.int64)
     if fast_quad_mode:
@@ -222,6 +251,9 @@ def hw_gelu_q78(x_q78: np.ndarray, fast_quad_mode: bool = False) -> np.ndarray:
 # =============================================================================
 # Engine 6: Hardware Token + Position Embedding (`yt_embed_engine.sv`)
 # =============================================================================
+
+# takes 8-bit token (wte) and position (wpe) embedding rows, dequantizes
+# each by mulitiplying with a 16 bit scale factor and adds them into Q7.8 activation vector
 def hw_embed_q78(
     wte_row_i8: np.ndarray,
     wpe_row_i8: np.ndarray,
@@ -236,6 +268,9 @@ def hw_embed_q78(
 # =============================================================================
 # Engine 7: 64-Bit Xorshift64* PRNG (`yt_topk_sampler.sv`)
 # =============================================================================
+
+# A lightweight pseudo-random generator using only XORs, bit-shifts and one 64- bit multiply
+# so Top-K sampler picks varied next words deterministically given a seed.
 class HardwareXorshift64Star:
     """Bit-exact match to `yt_topk_sampler.sv` PRNG."""
 

@@ -156,7 +156,7 @@ endpackage
 //    WR_DATA3 (0x5C)           WR_DATA2 (0x58)            WR_DATA1 (0x54)             WR_DATA0 (0x50)
 //    [127:96] (32b)            [95:64] (32b)              [63:32] (32b)               [31:0] (32b)
 
-
+// CPU writes in 4 32 bit chunks (bus width to CPU is 32 bits)
 
 // OP_GEMM
 // imm [15:0]:
