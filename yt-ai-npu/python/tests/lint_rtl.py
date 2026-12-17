@@ -10,6 +10,11 @@ Verifies across all SystemVerilog files in `rtl/`:
      pure algebraic `sfu_exp_q15`, `sfu_recip_q14`, `sfu_rsqrt_q14`, and `hw_gelu_q78` units!
 """
 
+
+#==================================================================================================
+# Just a syntax checker that also tests the special functions to prove they are precise.
+#==================================================================================================
+
 from __future__ import annotations
 import math
 import re
@@ -17,6 +22,7 @@ import sys
 from pathlib import Path
 import numpy as np
 
+# pints Python to the rtl/ folder and imports the math
 ROOT = Path(__file__).resolve().parent.parent.parent
 RTL_DIR = ROOT / "rtl"
 sys.path.insert(0, str(ROOT / "python"))
@@ -28,13 +34,13 @@ from golden.fixed_ops import (  # noqa: E402
     sfu_rsqrt_q14,
 )
 
-
+# Erases // and /* */ (human notes)
 def strip_comments(sv_text: str) -> str:
     text = re.sub(r"//.*", "", sv_text)
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     return text
 
-
+# read each hardware block's header and makes a checklist of its "pins" (input/output port names like clk, etc.)
 def parse_module_ports(clean_text: str) -> dict[str, set[str]]:
     modules: dict[str, set[str]] = {}
     pattern = re.compile(r"\bmodule\s+(\w+)\b(.*?)\)\s*;", flags=re.DOTALL)
@@ -66,9 +72,11 @@ def parse_module_ports(clean_text: str) -> dict[str, set[str]]:
 
 def verify_lut_free_sfu_precision() -> None:
     # 1. Confirm ZERO `*_lut.sv` files remain in `rtl/`
+    # No lookup tables allowed, so all math should be done with algebra
     lut_files = list(RTL_DIR.rglob("*lut*.sv"))
     assert not lut_files, f"Found unexpected LUT files in RTL: {lut_files}"
 
+    # exhaustive math proofs for 4 nonlinear functions
     # 2. Exhaustive `yt_sfu_exp`: all 4,096 Q7.8 inputs [0..4095]
     d = np.arange(0, 4096, dtype=np.int64)
     gold_exp = np.round(np.exp(-d / 256.0) * 32767.0)

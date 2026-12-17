@@ -4,9 +4,15 @@
 //   macros during OpenLane 2 ASIC synthesis when `SKY130_OPENRAM_MACRO` is defined
 // - Maps cleanly to Block RAM (BRAM / UltraRAM) on Xilinx / Lattice / Intel FPGAs
 // - Cycles-accurate 1-cycle read latency in Verilator / Icarus RTL simulation
+
+
+// 1R1W memory block used for every on-chip SRAM in the NPU.
+// Basically a template class that are instantiated in yt_npu_top and yt_pingpong
+// Also used in gemm_engine, softmax_engine, topk_sampler for internal scratchpad
 // =============================================================================
 `default_nettype none
 
+// $clog2(DEPTH) auto-computes how many address bits are needed to index DEPTH slots (10)
 module yt_sram_1r1w #(
     parameter int DEPTH  = 1024,
     parameter int WIDTH  = 32,
@@ -14,15 +20,21 @@ module yt_sram_1r1w #(
 )(
     input  wire                 clk,
     // Read Port (1-cycle synchronous read latency)
+    // Turn on rd_en and put an address on rd_addr. After one clk tick, the stored number appears on rd_data
     input  wire                 rd_en,
     input  wire  [ADDR_W-1:0]   rd_addr,
     output logic [WIDTH-1:0]    rd_data,
     // Write Port
+    // same for write
     input  wire                 wr_en,
     input  wire  [ADDR_W-1:0]   wr_addr,
     input  wire  [WIDTH-1:0]    wr_data
 );
 
+// Path A: ASIC Silicon
+// silicon chips can't synthesize huge mem[] arrays out of flip-flops
+// They use pre-built memory blocks called OpenRAM macros (each 512words x 32bits)
+// need more then generate loops.
 `ifdef SKY130_OPENRAM_MACRO
     // -------------------------------------------------------------------------
     // ASIC Hard Macro Decomposition Hook for SkyWater SKY130 OpenRAM
@@ -77,6 +89,11 @@ module yt_sram_1r1w #(
     assign rd_data = rd_dout_grid[rd_row_sel_q][WIDTH-1:0];
 
 `else
+
+    // Path B: FPGA Array
+    // creates a storage array and hints FPGA tools use dedicated Block RAM.
+
+
     // -------------------------------------------------------------------------
     // Synthesizable Behavioral / FPGA BRAM Model (Yosys / Vivado / Verilator)
     // Write-first bypass if reading & writing identical address on same edge

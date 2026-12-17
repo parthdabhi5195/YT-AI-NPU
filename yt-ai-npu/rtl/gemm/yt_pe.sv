@@ -21,6 +21,7 @@ module yt_pe #(
     output logic signed [ACC_W-1:0]   acc_out
 );
 
+    // u_mac computes acc_out = acc_out + (a_in * b_in) on every active clock tick.
     yt_mac_w8a16 #(
         .ACT_W (ACT_W),
         .WGT_W (WGT_W),
@@ -35,6 +36,8 @@ module yt_pe #(
         .acc_out   (acc_out)
     );
 
+    // flip flop that only updates on rising edge or rst_n is 0
+    // moves activations to the east, and weights south
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             a_out <= '0;
