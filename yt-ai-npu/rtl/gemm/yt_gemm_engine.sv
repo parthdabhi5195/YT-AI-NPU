@@ -7,6 +7,11 @@
 // - Built-in INT32 bias addition from PARAM_SRAM (FLAG_BIAS_EN)
 // - Built-in Q7.8 requantization, Attention Score (>>>6), Context (>>>10),
 //   and Output Accumulation (FLAG_ACCUMULATE for 4x512 fused MLP slices)
+
+
+// Sits at Engine Slot 0 and performs every linear projection (Q/K/V WO, WFC, WPROJ)
+// attention score/context multiply, and 50257 vocab LM_HEAD tile in the NPU
+// Below the code is a complete visualization to help with understanding the code.
 // =============================================================================
 `default_nettype none
 
@@ -20,7 +25,8 @@ module yt_gemm_engine
     input  wire                       clk,
     input  wire                       rst_n,
 
-    // Decoded Microcode Command
+    // Physical wires sticking out of this module
+    // Tell engine matrix sizes (M,N,K), where data lives in memory, what options (cmd_flags) to enable
     input  wire                       cmd_valid,
     input  wire  [15:0]               cmd_src0,   // ACT_SRAM word base (A[M, K])
     input  wire  [15:0]               cmd_src1,   // PARAM_SRAM bias base (when FLAG_BIAS_EN) or WGT byte offset
@@ -32,16 +38,21 @@ module yt_gemm_engine
     input  wire  [15:0]               cmd_imm,    // {shift[7:0], mult_u8[7:0]}
 
     // ACT_SRAM Read Port (16-bit Q7.8 elements, 1-cycle latency)
-    output logic                      act_rd_en,
-    output logic [ACT_ADDR_W-1:0]     act_rd_addr,
-    input  wire  signed [15:0]        act_rd_data,
+    // outputs a request to SRAM to recieve data back in
+    // sends enable and addr to SRAM, and recieves data back next cycle.
+    output logic                      act_rd_en, // tells memory I want to read
+    output logic [ACT_ADDR_W-1:0]     act_rd_addr, // this is the address I want to look at
+    input  wire  signed [15:0]        act_rd_data, // after one clk tick, memory inputs these wires to engine
 
     // ACT_SRAM Write Port (16-bit Q7.8 elements)
+    // to write to memory, all three signals leave the engine.
     output logic                      act_wr_en,
     output logic [ACT_ADDR_W-1:0]     act_wr_addr,
     output logic signed [15:0]        act_wr_data,
 
     // WGT_SRAM Read Port (128-bit = 16 x INT8 per cycle, 1-cycle latency)
+    // during decoding, Activations (A) is only 1 row, while weights (B) is (64x512)
+    // this is why act_rd_data is 16 bits, while this is 128 bits
     output logic                      wgt_rd_en,
     output logic [10:0]               wgt_rd_beat_addr,
     input  wire  [127:0]              wgt_rd_data,
@@ -541,3 +552,159 @@ module yt_gemm_engine
 endmodule
 
 `default_nettype wire
+
+// Complete visualization of this file
+
+/*
+What is happening in the file:
+
+quick notes: 
+* buf a is just directly filled from matrix a, while buf b is filled from the ping pong sram, 
+where ping is what buf b reads and pong is what loads the next batch
+
+  cmd_valid, cmd_src0/1/dst, cmd_M/N/K, cmd_flags, cmd_imm (from yt_ucode_decode)
+                                    │
+                                    ▼
+┌────────────────────── yt_gemm_engine (Slot 0: ENG_GEMM) ───────────────────────┐
+│                                                                                 │
+│  ┌───────────────────────────────────────────────────────────────────────────┐  │
+│  │ FSM Controller & Counters (r_*, m/n/k_tile[11:0], ld_phase, st_phase)     │──┼──► busy, done
+│  └───────────────────────────────────────────────────────────────────────────┘  │
+│                                                                                 │
+│   ACT_SRAM (32 KB)           WGT_SRAM (32 KB, 2x16 KB Ping-Pong)                │
+│   act_rd_addr[13:0] ──►      wgt_rd_beat_addr[10:0] ──►                         │
+│   act_rd_data[15:0] ◄──      wgt_rd_data[127:0] (16x INT8/beat) ◄──             │
+│           │                                  │                                  │
+│           ▼ (1 elem / 2 cyc)                 ▼ (FAST: 16 B / 2 cyc,             │
+│   ┌───────────────┐                  ┌───────┴───────┐   SCALAR: 1 B / 2 cyc)   │
+│   │ buf_a[16][16] │                  │ buf_b[16][16] │                          │
+│   │  INT16 (Q7.8) │                  │     INT8      │                          │
+│   └───────┬───────┘                  └───────┬───────┘                          │
+│           │ sa_a_col[i]                      │ sa_b_row[j]                      │
+│           │ = buf_a[i][cnt - i]              │ = buf_b[cnt - j][j]              │
+│           ▼ (diagonal skew)                  ▼ (diagonal skew)                  │
+│   ┌───────────────────────────────────────────────────────────┐                 │
+│   │ u_systolic : yt_systolic_array (16x16 = 256 yt_pe cells)  │                 │
+│   │   • Activations flow EAST (→), Weights flow SOUTH (↓)     │                 │
+│   │   • Each PE accumulates INT32 locally (acc_out[16][16])   │                 │
+│   └────────────────────────────┬──────────────────────────────┘                 │
+│                                │ sa_acc[st_r][st_c] (INT32)                     │
+│                                ▼                                                │
+│  ┌──────────────────┐       ┌─────┐                                             │
+│  │ u_acc_sram (1KB) │◄─────►│  +  │  (only adds u_acc_sram when multi_k         │
+│  │ 256 x 32b INT32  │       └──┬──┘   and !first_k_tile)                        │
+│  └──────────────────┘          │ final_acc_sum (INT32)                          │
+│                                ▼                                                │
+│  PARAM_SRAM (8 KB) ────────►┌─────┐  (adds param_rd_data if r_bias_en)          │
+│  param_rd_data[31:0]        │  +  │                                             │
+│                             └──┬──┘                                             │
+│                                ▼                                                │
+│                      ┌───────────────────┐                                      │
+│                      │ Scale / Requant   │                                      │
+│                      │  • ATTN_SCORE >>>6│                                      │
+│                      │  • ATTN_CTX  >>>10│                                      │
+│                      │  • requantize_q78 │                                      │
+│                      │  • saturate_i16   │                                      │
+│                      └─────────┬─────────┘                                      │
+│                                ▼ post_val_q78 (INT16)                           │
+│   ACT_SRAM[dst] ────────────►┌───┐  (adds old dst if FLAG_ACCUMULATE)           │
+│   (act_rd_data[15:0])        │ + │  + clamp [-32768..32767]                     │
+│                              └─┬─┘                                              │
+│                                ▼                                                │
+│                    act_wr_en, act_wr_addr[13:0], act_wr_data[15:0]              │
+└────────────────────────────────┼────────────────────────────────────────────────┘
+                                 ▼
+                         ACT_SRAM (32 KB)
+
+
+The FSM:
+ basically it manages splitting into 16x16 chunks, then when to do matrix multiplication 
+ of buf_a and buf_b, when to clear the accumulators, when to add the bias, when to requantize
+  ST_IDLE ──(cmd_valid)──► ST_SETUP ──► ST_TILE_SETUP ◄──────────────────────┐
+                                              │                              │
+                                              ▼                              │
+                                          ST_LOAD_A                          │
+                                         (ld_phase 0↔1)                      │
+                                         /            \                      │
+                         fast_b_aligned=1              fast_b_aligned=0      │
+                                       /                \                    │
+                                      ▼                  ▼                   │
+                              ST_LOAD_B_FAST      ST_LOAD_B_SCALAR           │
+                               (16 B/beat)          (1 B/beat)               │
+                                       \                /                    │
+                                        ▼              ▼                     │
+                                          ST_CLEAR_SA                        │
+                                              │                              │
+                                              ▼                              │
+                                         ST_STREAM_SA                        │
+                                    (cnt = 0 .. stream_max)                  │
+                                              │                              │
+                                              ▼                              │
+                                           ST_STORE                          │
+                       ┌──────────────────────┼──────────────────────┐       │
+                       ▼                      ▼                      ▼       │
+               multi_k & first_k      multi_k & middle_k        last_k_tile  │
+               write u_acc_sram       rd u_acc → + → wr u_acc   rd opt →     │
+                 (1 cyc/elem)            (2 cyc/elem)           scale/bias → │
+                       │                      │                 wr ACT_SRAM  │
+                       └──────────────────────┼──────────────────────┘       │
+                                              ▼                              │
+                                         ST_TILE_NEXT ────(more tiles)───────┘
+                                  loop: k_tile → n_tile → m_tile
+                                              │
+                                       (all tiles done)
+                                              ▼
+                                           ST_DONE ──(done=1)──► ST_IDLE
+
+What diagonal matrix multiplication looks like:
+Cycle (cnt)   Fed on West (a_col)    Fed on North (b_row)    What each PE multiplies & adds this cycle
+───────────   ───────────────────    ────────────────────    ─────────────────────────────────────────
+  cnt = 0     row0: a00              col0: b00               PE[0][0] += a00 * b00
+              row1:  0               col1:  0
+
+  cnt = 1     row0: a01              col0: b10               PE[0][0] += a01 * b10   (done!)
+              row1: a10              col1: b01               PE[0][1] += a00 * b01   (a00 shifted east)
+                                                             PE[1][0] += a10 * b00   (b00 shifted south)
+
+  cnt = 2     row0:  0               col0:  0                PE[0][1] += a01 * b11   (done!)
+              row1: a11              col1: b11               PE[1][0] += a11 * b10   (done!)
+                                                             PE[1][1] += a10 * b01   (both shifted!)
+
+  cnt = 3     row0:  0               col0:  0                PE[1][1] += a11 * b11   (done!)
+              row1:  0               col1:  0
+
+  How matrices are split and then mulitplied:
+  Splitting your matrices into 16x16 squares
+  each are stored as buf_a and buf_b. 
+  we are using the systolic array to matrix multiply each buf a and buf b, 
+  meaning it will output a 16x16 matrix that will be used for accumulation 
+  until all elements of the columns of B are exhaused (multiplied)
+
+  Matrix A (32x32)       Matrix B (32x32)       Output C (32x32)
+  ┌─────┬─────┐          ┌─────┬─────┐          ┌─────┬─────┐
+  │ A00 │ A01 │  (row 0) │ B00 │ B01 │          │ C00 │ C01 │   where C00 = A00·B00 + A01·B10
+  ├─────┼─────┤          ├─────┼─────┤          ├─────┼─────┤         C01 = A00·B01 + A01·B11
+  │ A10 │ A11 │  (row 1) │ B10 │ B11 │          │ C10 │ C11 │         C10 = A10·B00 + A11·B10
+  └─────┴─────┘          └─────┴─────┘          └─────┴─────┘         C11 = A10·B01 + A11·B11
+   k=0   k=1              n=0   n=1
+   
+  What matrix multiplication looks like with larger arrays:
+  A is just the activations from the input, that why it is 1x512
+  A = ACT_NORM [1 x 512] (INT16)         B = WQ[h] [512 x 64] (INT8, 32 KB)
+  ┌───┬───┬───┬─────┬───┐                ┌─────┬─────┬─────┬─────┐
+  │A0 │A1 │A2 │ ... │A31│  (each 1x16)   │B0,0 │B0,1 │B0,2 │B0,3 │ k=0  (each 16x16)
+  └───┴───┴───┴─────┴───┘                ├─────┼─────┼─────┼─────┤
+   k=0 k=1 k=2       k=31                │B1,0 │B1,1 │B1,2 │B1,3 │ k=1
+                                         ├─────┼─────┼─────┼─────┤
+                                         │ ... │ ... │ ... │ ... │ ...
+                                         ├─────┼─────┼─────┼─────┤
+                                         │B31,0│B31,1│B31,2│B31,3│ k=31
+                                         └─────┴─────┴─────┴─────┘
+                                          n=0   n=1   n=2   n=3
+
+  Output C = Q_h [1 x 64] (INT16, ACT_SRAM[0x2000])
+  ┌─────┬─────┬─────┬─────┐
+  │ C0  │ C1  │ C2  │ C3  │   (each 1x16 -> total 1 x 64 = 128 bytes)
+  └─────┴─────┴─────┴─────┘
+   0..15 16..31 32..47 48..63
+   */

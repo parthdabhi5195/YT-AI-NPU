@@ -195,3 +195,48 @@ endpackage
 // | DYN |  loop   |    DDR    |  SRAM   |
 // | IDX |  mode   |  region   | target  |
 // +-----+---------+-----------+---------+
+
+
+
+// =============================================================================
+// HOW THIS FILE FITS INTO THE OVERALL NPU SYSTEM
+// =============================================================================
+// `yt_isa_pkg` is the shared 128-bit instruction contract between the Python
+// compiler (`ucode_compiler.py`) and the NPU hardware (`yt_ucode_decode.sv`).
+//
+// [1] LOADING INSTRUCTIONS (CPU -> NPU via 32-bit AXI4-Lite MMIO)
+//
+//   Python Compiler         Host CPU (32b Bus)        yt_axi_lite_regs.sv        UCODE_SRAM
+//  (ucode_compiler)         WR_DATA0 (0x50) [31:0]  -> ucode_stage_q[31:0]
+//   packs 128-bit   ----->  WR_DATA1 (0x54) [63:32] -> ucode_stage_q[63:32]
+//   instruction             WR_DATA2 (0x58) [95:64] -> ucode_stage_q[95:64]
+//                           WR_DATA3 (0x5C)[127:96] -> combines all 128 bits ---> writes 128b word
+//                                                      & auto-increments ptr      (1024 x 128b)
+//   Then CPU pushes prompt tokens (MMIO register 0x38, storing the tokens in TOK_SRAM), inputs scales/sampling cfg, and writes START -> REG_CTRL (0x00).
+//
+// [2] EXECUTING INSTRUCTIONS INSIDE THE NPU (Autonomous Loop)
+//
+//   yt_token_sequencer (tracks cur_pos & cur_tok_id from TOK_SRAM)
+//          |
+//          | step_start
+//          v
+//   yt_ucode_fetch  <--- reads 128b word at `pc_q` (1-cycle latency) --- UCODE_SRAM
+//          |
+//          | instr_valid + instr_data[127:0]
+//          v
+//   yt_ucode_decode
+//     1. Calls `decode_ucode(instr_data)` (this file) -> splits into opcode, flags, bases, M/N/K, imm
+//     2. Handles flow ops locally: OP_LOOP_BEGIN/END (L0/L1 counters -> branch_target), OP_BARRIER, OP_END
+//     3. Computes dynamic DDR / KV / SRAM loop offsets & checks `yt_scoreboard` (all_idle / engine_busy)
+//     4. Pulses `*_cmd_valid` to 1 of the 8 hardware engines:
+//          +--> ENG_GEMM      (16x16 W8A16 Systolic)   +--> ENG_VEC       (Q7.8 ALU / COPY2D)
+//          +--> ENG_SOFTMAX   (512-ctx Causal Softmax)  +--> ENG_DMA       (128b DDR <-> SRAM / KV)
+//          +--> ENG_LAYERNORM (Divider-free LayerNorm)  +--> ENG_EMBED     (WTE + WPE Dequant)
+//          +--> ENG_GELU      (LUT-free Analytic GELU)  +--> ENG_TOPK      (50,257-Vocab Sampler)
+//          |                                                  |
+//          +---- engine `done` pulse clears `yt_scoreboard` <-+
+//
+//   On OP_END (or prefill early-exit), `step_done_pulse` returns to `yt_token_sequencer`,
+//   which pushes any sampled token to the host FIFO (`0x3C`) / TOK_SRAM and loops until
+//   <|endoftext|> (50256) or max_new_tokens, then raises `irq`.
+// =============================================================================

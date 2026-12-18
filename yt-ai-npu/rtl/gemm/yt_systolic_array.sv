@@ -1,6 +1,9 @@
 // =============================================================================
 // 16x16 W8A16 Systolic Array (yt_systolic_array.sv)
 // 256 Processing Elements: INT16 activations flow east, INT8 weights flow south
+
+
+// This file just connects adjacent cells and makes the GEMM grid.
 // =============================================================================
 `default_nettype none
 
@@ -64,3 +67,55 @@ module yt_systolic_array #(
 endmodule
 
 `default_nettype wire
+
+/*
+
+  Global Controls (broadcast to all 256 PEs):  clk, rst_n, clear_acc, en
+
+                        NORTH EDGE: 16 x INT8 Weights (b_row[0..15])
+                     b_row[0]          b_row[1]                  b_row[15]
+                        | (b_wire[0][0])  | (b_wire[0][1])          | (b_wire[0][15])
+                        v                 v                         v
+  WEST EDGE:       +---------+       +---------+               +---------+
+  16 x INT16       | PE[0,0] | a_w   | PE[0,1] |  a_w          |PE[0,15] | a_wire[0][16]
+  a_col[0] ------> | acc_out |-----> | acc_out |-----> ... --> | acc_out |----> (unused)
+  (a_wire[0][0])   |  [0][0] | [0,1] |  [0][1] |  [0,2]        | [0][15] |
+                   +---------+       +---------+               +---------+
+                        | b_wire[1][0]    | b_wire[1][1]            | b_wire[1][15]
+                        v                 v                         v
+                   +---------+       +---------+               +---------+
+  a_col[1] ------> | PE[1,0] |-----> | PE[1,1] |-----> ... --> |PE[1,15] |----> (unused)
+  (a_wire[1][0])   |  [1][0] |       |  [1][1] |               | [1][15] |
+                   +---------+       +---------+               +---------+
+                        |                 |                         |
+                        v                 v                         v
+                       ...               ...                       ...
+                        |                 |                         |
+                        v                 v                         v
+                   +---------+       +---------+               +---------+
+  a_col[15] -----> |PE[15,0] |-----> |PE[15,1] |-----> ... --> |PE[15,15]|----> (unused)
+  (a_wire[15][0])  | [15][0] |       | [15][1] |               |[15][15] |
+                   +---------+       +---------+               +---------+
+                        |                 |                         |
+                        v                 v                         v
+                    (unused)          (unused)                  (unused)
+                 b_wire[16][0]     b_wire[16][1]             b_wire[16][15]
+
+  OUTPUT BUS:  acc_out[0..15][0..15]  (all 256 x 32-bit stationary sums -> yt_gemm_engine)
+
+
+                       b_in (8-bit weight from PE above)
+                         |
+                         +--------------+
+                         v              |
+  a_in (16-bit act) ---> (*) ---> (+)   |  (1-cycle delay reg)
+    |                   24b prod  ^ |   v
+    |                             | |  b_out (8-bit -> PE below)
+    +---> [1-cycle delay reg]     | v
+    |        |                   [acc_out[gi][gj]] (32-bit stationary register)
+    |        v
+    |      a_out (16-bit -> PE right)
+    |
+    +--- (Note: a_in*b_in stays local; only raw a_in & b_in are forwarded!)
+
+*/
