@@ -288,3 +288,73 @@ module yt_softmax_engine
 endmodule
 
 `default_nettype wire
+
+/*
+Performing Softmax on the activations matrix!
+
+  cmd_valid, cmd_rows, cmd_length, cmd_src_base,
+  cmd_dst_base, causal_mask_en, causal_base
+                  │
+                  ▼
+     ┌────────────────────────────────────────┐
+     │      FSM Controller (13 States)        │───► busy (1b)
+     │  S_IDLE ─► P1 (Max) ─► P2 (Exp+Sum)    │───► done (1b pulse)
+     │         ─► Norm/Recip ─► P3 (Scale/Wr) │
+     │  Regs: row_idx, col_idx, r_*, is_masked│
+     └───┬──────────┬──────────┬──────────┬───┘
+         │          │          │          │
+   addr  ▼    exp_req         recip_req   ▼ addr
+  ┌─────────────┐   │          │   ┌───────────────┐
+  │  ACT_SRAM   │   │          │   │   ACT_SRAM    │
+  │ (Read Port) │   │          │   │  (Write Port) │
+  └──────┬──────┘   │          │   └───────▲───────┘
+         │          │          │           │
+         │ act_rd_data (Q7.8, 16b signed)  │ act_wr_data (Q0.15, 16b)
+         │          │          │           │
+   ┌─────┴──────────┼──────────┘           │
+   │                │                      │
+   ▼ [PASS 1]       ▼ [PASS 2]             │ [PASS 3]
+┌────────────┐   ┌──────────────────┐   ┌───────────────────────┐
+│ Max Unit   │   │ raw_diff =       │   │ Clamp to [0..32767]   │
+│ (if !mask  │   │  r_max - data    │   └──────────▲────────────┘
+│  & x>r_max)│   │ clamp [0..4095]  │              │
+└─────┬──────┘   └────────┬─────────┘   ┌──────────┴────────────┐
+      │                   │ clamped_diff│ Shift >> r_rshift     │
+      ▼                   ▼             │ (or << -r_rshift)     │
+┌────────────┐   ┌──────────────────┐   └──────────▲────────────┘
+│   r_max    │──►│   u_sfu_exp      │              │ p3_prod (48b)
+│ (16b reg)  │   │  (yt_sfu_exp)    │   ┌──────────┴────────────┐
+└────────────┘   │ Base-2 Horner    │   │   Multiply (48-bit)   │
+                 └────────┬─────────┘   └───▲───────────────▲───┘
+                          │ exp_q15         │               │
+                 ┌────────┴────────┐        │               │
+                 │ MUX (0 if mask) │        │               │
+                 └───┬─────────┬───┘        │               │
+                     │         │            │               │
+          ┌──────────┘         ▼            │               │
+          ▼              ┌───────────┐      │               │
+  ┌───────────────┐      │   r_sum   │      │               │
+  │ u_exp_scratch │      │ (32b reg) │      │               │
+  │  512 x 16b    │      └─────┬─────┘      │               │
+  │  (yt_sram_1r1w│            │            │               │
+  │   1 KB local) │            ▼            │               │
+  └───────┬───────┘   ┌──────────────────┐  │               │
+          │           │ CLZ Normalizer   │  │               │
+          │           │ (calc_m16 in     │  │               │
+          │           │  [32768..65535]) │  │               │
+          │           └──┬────────────┬──┘  │               │
+          │              │ calc_rshift│ calc_m16            │
+          │              ▼            ▼     │               │
+          │       ┌────────────┐ ┌────────────────┐         │
+          │       │  r_rshift  │ │  u_sfu_recip   │         │
+          │       │  (7b reg)  │ │ (yt_sfu_recip) │         │
+          │       └────────────┘ │ Newton-Raphson │         │
+          │                      └───────┬────────┘         │
+          │                              │ recip_q14        │
+          │                              ▼                  │
+          │                      ┌───────────────┐          │
+          │                      │  r_recip_val  │──────────┘
+          │                      │   (16b reg)   │
+          └─────────────────────►└───────────────┘
+                 scr_rd_data (Q0.15) ──► feeds left input of Multiply
+*/
