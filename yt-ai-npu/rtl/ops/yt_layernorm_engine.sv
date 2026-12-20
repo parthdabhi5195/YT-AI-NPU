@@ -271,3 +271,47 @@ module yt_layernorm_engine
 endmodule
 
 `default_nettype wire
+
+/*
+  cmd_valid, cmd_rows/len/src/dst/pbase ──►┌──────────────────────────────────────┐
+                                           │  FSM Controller (11 States)          │
+                                           │  S_IDLE -> P1(RD/ACC) -> P2(RD/ACC)  │
+                                           │  -> S_NORM_VAR -> S_RSQRT_WAIT       │
+                                           │  -> P3(RD/WR) -> S_NEXT_ROW -> DONE  ├──► busy, done
+                                           └──┬──────────┬──────────┬──────────┬──┘
+                                              │          │          │          │
+                                        addr/en      rsqrt_req  p3_en/addr   row/col
+                                              │          │          │        counters
+                                              ▼          │          ▼
+   ┌──────────────┐   act_rd_data (16b Q7.8)             │    ┌──────────────────────┐
+   │  ACT_SRAM    ├──────────────────────────┬───────────┼───►│ Pass 3 Math (comb)   │
+   │  (external)  │◄── act_wr_data (16b) ────┼───────────┼────┤  (x - r_mean)        │
+   └──────────────┘        ▲                 │           │    │  * r_inv_std_q12 >>>12│
+                           │                 │           │    │  * gamma         >>>12│
+   ┌──────────────┐        │                 │           │    │  + beta  -> clamp_i16 │
+   │  PARAM_SRAM  ├── param_rd_data (32b) ───┼───────────┼───►│    (p3_out)          │
+   │  (external)  │   [31:16]=beta  (Q7.8)   │           │    └──────────────────────┘
+   └──────────────┘   [15:0] =gamma (Q4.12)  │           │               ▲
+                                             │           │               │ r_inv_std_q12
+                     ┌───────────────────────┴──┐        │               │ (24b, Q?.12)
+                     │ Pass 1: Mean Accumulator │        │               │
+                     │ sum_acc += x             │        │       ┌───────┴─────────┐
+                     │ r_mean  <= sum >>> log2N │        │       │ Rescale & Clamp │
+                     └────────────┬─────────────┘        │       │ (rsqrt<<6)>>k   │
+                                  │ r_mean (16b Q7.8)    │       │ cap 24'h0F_FFFF │
+                                  ▼                      │       └───────▲─────────┘
+                     ┌──────────────────────────┐        │               │ rsqrt_q14
+                     │ Pass 2: Var Accumulator  │        │               │ (Q2.14, valid)
+                     │ d = x - r_mean           │        │       ┌───────┴─────────┐
+                     │ sum_sq += d * d (48b)    │        └──────►│ u_sfu_rsqrt     │
+                     │ v8 = ((sum_sq>>log2N)+1) │                │ (yt_sfu_rsqrt)  │
+                     │      << 8                │                │ LUT-free NR     │
+                     └────────────┬─────────────┘                └───────▲─────────┘
+                                  │ v8_val (40b)                         │ calc_m16 (16b)
+                                  ▼                                      │
+                     ┌──────────────────────────┐                        │
+                     │ Bit-Pair CLZ Normalizer  ├────────────────────────┘
+                     │ pick smallest k in 1..16 │
+                     │ s.t. (v8 >> 2k) < 256    ├──► norm_k (5b register)
+                     └──────────────────────────┘
+*/
