@@ -8,6 +8,12 @@
 //     y_{n+1} = (y_n * (3 - m * y_n^2)) / 2
 // - Critical path: strictly 1 integer multiply per clock cycle
 // - Accuracy: <= 1 LSB error in Q2.14 (< 0.01% relative error)
+
+// Trying to compute 1 / sqrt(x) without division and sqrt()
+    // Part 1: make rough straight line guess
+    // Part 2: Run through Newton-Raphson
+
+// Used inside layernorm_engine.sv to compute 1 / sqrt(variance + eps)
 // =============================================================================
 `default_nettype none
 
@@ -112,3 +118,63 @@ module yt_sfu_rsqrt (
 endmodule
 
 `default_nettype wire
+
+
+/*
+
+Input is guarenteed to exist between [0.25, 1.00)
+  m_u16 [15:0] (Q0.16)
+         │
+         ▼
+  ┌────────────────┐
+  │ Clamp >= 16384 │──► m_eff [15:0] ───────────────────────┐
+  └──────┬─────────┘                                        │
+         │ bit [15] (m >= 0.5?)                             │ (saved on req_valid)
+         ├──► [MUX: slope]     (13353 / 37028)              ▼
+         ├──► [MUX: intercept] (29573 / 41779)         ┌─────────┐
+         │                                             │ REG r_m │ [15:0]
+         ▼                                             └────┬────┘
+  y_seed = inter - ((m_eff * slope) >> 16)                  │
+         │                                                  │
+         │  (on S_IDLE + req_valid)                         │
+         ▼                                                  │
+  ┌─────────────┐                                           │
+  │   REG r_y   │◄──────────────────────┐                   │
+  │ (Q2.14 16b) │                       │ (S_NR1_MUL:       │
+  └──┬───┬───┬──┘                       │  update guess)    │
+     │   │   │                          │                   │
+     │   │   └──────► [ (y*y + 8192) >> 14 ]  (Step 1: SQ)  │
+     │   │                     │                            │
+     │   │                     ▼                            │
+     │   │               ┌───────────┐                      │
+     │   │               │ REG r_y2  │ (Q4.14 18b)          │
+     │   │               └─────┬─────┘                      │
+     │   │                     │                            │
+     │   │                     ▼                            │
+     │   │         [ 49152 - ((r_m*r_y2 + 32768) >> 16) ]   │
+     │   │                     │          (Step 2: SUB)     │
+     │   │                     ▼                            │
+     │   │             ┌───────────────┐                    │
+     │   │             │REG r_three_   │ (Q2.14 16b)        │
+     │   │             │    minus      │                    │
+     │   │             └───────┬───────┘                    │
+     │   │                     │                            │
+     │   └────────────► [ (r_y * r_three_minus + 16384) >> 15 ]
+     │                         │          (Step 3: MUL)
+     │                         ▼
+     │                  [ Clamp <= 32768 ] ──(Round 1)──────┘
+     │                         │
+     │                    (Round 2: S_NR2_MUL)
+     │                         ▼
+     │                  ┌───────────────┐
+     │                  │ REG rsqrt_q14 │──► rsqrt_q14 [15:0] (Q2.14)
+     │                  └───────────────┘
+     │
+  FSM Control Timeline (8-state ring, 1 multiply/cycle):
+  S_IDLE ──(req_valid)──► S_NR1_SQ ──► S_NR1_SUB ──► S_NR1_MUL
+     ▲                                                   │
+     └── S_DONE ◄── S_NR2_MUL ◄── S_NR2_SUB ◄── S_NR2_SQ ┘
+           │
+           └──► resp_valid = 1 (1-cycle pulse)
+
+*/
