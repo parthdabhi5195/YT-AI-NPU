@@ -151,3 +151,77 @@ module yt_embed_engine
 endmodule
 
 `default_nettype wire
+
+/*
+this engine reads a token embedding from WGT_SRAM Bank 0 and a position embedding from Bank 1.
+Then we convert INT8 (WGT_SRAM) into Q7.8 (ACT_SRAM) 
+
+Literally all this file does:
+for beat in range(32):                     # 32 chunks of 16 numbers (= 512 total)
+    wte_16 = WGT_SRAM_BANK0[beat]          # grab 16 INT8 word bytes     (1 tick to ask + 1 to catch)
+    wpe_16 = WGT_SRAM_BANK1[beat]          # grab 16 INT8 position bytes (overlapped!)
+    for lane in range(16):                 # walk through them 1 pair at a time
+        w = (wte_16[lane] * wte_deq) >> 8  # unpack word byte -> Q7.8
+        p = (wpe_16[lane] * wpe_deq) >> 8  # unpack pos byte  -> Q7.8
+        ACT_SRAM[dst + beat*16 + lane] = clamp_i16(w + p)
+
+
+
+  ================================================================================
+                          yt_embed_engine (ENG_EMBED)
+  ================================================================================
+
+  HOST / DECODER INPUTS                       CONTROL FSM (state_t)
+  ---------------------          ┌─────────────────────────────────────────────┐
+  cmd_valid ────────────────────►│ S_IDLE ─► S_RD_WTE ─► S_RD_WPE ─► S_LATCH_WPE│
+  cmd_length[15:0] ─┐            │              ▲                         │     │
+  cmd_dst_base[15:0]┼──►[r_len,  │              │ (!last_beat)            ▼     │
+                    │    r_dst,  │              └──── S_WRITE_16 (x16) ◄──┘     │
+                    │ total_beats]                        │ (last_lane &        │
+                    │            │                        │  last_beat)         │
+                    │            │                        ▼                     │
+                    │            │                     S_DONE ──► S_IDLE        │
+                    │            └───────┬──────────────────────────┬───────────┘
+                    │                    │                          ├──► busy (state != S_IDLE)
+                    │            [beat_idx, lane_idx]               └──► done (state == S_DONE)
+                    │                    │
+  =======================================│========================================
+   DATA PATH (128b WGT_SRAM In ──► 16-Lane Dequant & Sum ──► 16b ACT_SRAM Out)
+  ================================================================================
+
+   WGT_SRAM Addr Mux:
+     S_RD_WTE: {1'b0, beat_idx} (Bank 0 = WTE) ──► wgt_rd_beat_addr[10:0], wgt_rd_en
+     S_RD_WPE: {1'b1, beat_idx} (Bank 1 = WPE) ──┘
+
+                                 wgt_rd_data[127:0] (1-cycle SRAM reply)
+                                      │
+                        ┌─────────────┴─────────────┐
+            (in S_RD_WPE)│                           │(in S_LATCH_WPE)
+                        ▼                           ▼
+              ┌──────────────────┐        ┌──────────────────┐
+              │ wte_beat_buf[127:0]       │ wpe_beat_buf[127:0]
+              │  (16 x INT8)     │        │  (16 x INT8)     │
+              └────────┬─────────┘        └────────┬─────────┘
+                       │                           │
+         lane_idx ────►▼                           ▼◄──── lane_idx
+                 [16:1 Byte MUX]             [16:1 Byte MUX]
+                 cur_wte_i8 [7:0]            cur_wpe_i8 [7:0]
+                       │                           │
+                       ▼                           ▼
+   wte_deq_u16 ──► ( × ) ──► ( >>> 8 )       ( × ) ◄── wpe_deq_u16
+   ({1'b0, u16})   wte_q78 [31:0]  │         │  wpe_q78 [31:0]
+                                   │         └── ( >>> 8 )
+                                   ▼             │
+                                 ( + ) ◄─────────┘
+                                   │
+                                   ▼
+                        ┌─────────────────────┐
+                        │   saturate_i16()    │
+                        │ [-32768 .. +32767]  │
+                        └──────────┬──────────┘
+                                   │
+                                   ▼
+                             act_wr_data[15:0] (Q7.8)
+   r_dst + {beat_idx, lane_idx} ──► act_wr_addr[13:0]   ──► ACT_SRAM (enabled only
+   (state == S_WRITE_16)        ──► act_wr_en               during S_WRITE_16)
+*/
