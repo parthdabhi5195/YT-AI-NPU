@@ -213,3 +213,66 @@ module yt_gelu_engine
 endmodule
 
 `default_nettype wire
+
+/*
+
+FAST_QUAD_MODE: optional fast shortcut to computing exact sigmoid GELU inspired by I-BERT paper
+  cmd_valid, cmd_rows, cmd_length, cmd_src_base, cmd_dst_base
+                             │
+                             ▼
+             ┌───────────────────────────────┐
+             │      FSM Controller (state)   │──► busy (state != S_IDLE)
+             │  r_total, r_idx, r_src, r_dst │──► done (state == S_DONE)
+             └───┬───────────────────────┬───┘
+                 │ act_rd_en             │ act_wr_en
+                 │ addr = r_src + r_idx  │ addr = r_dst + r_idx
+                 ▼                       ▲
+            [ ACT_SRAM ]                 │ act_wr_data = r_out
+                 │                       │
+                 │ act_rd_data (Q7.8)    │
+                 ▼                       │
+        ┌────────┴────────────────┐      │
+        │  Asymptote Check        │      │
+        │  x >= +1280 (+5.0) ─────┼──► r_out = x ──────────────────────┐ (3 cycles/elem)
+        │  x <= -1280 (-5.0) ─────┼──► r_out = 0 ──────────────────────┤
+        └────────┬────────────────┘                                    │
+                 │ (-5.0 < x < +5.0)                                   │
+                 ▼                                                     │
+        ┌─────────────────────────┐                                    │
+        │ Reg: r_x, r_x2 = x²>>8  │                                    │
+        └───┬────────────┬────────┘                                    │
+            │            │ (if FAST_QUAD_MODE == 1)                    │
+            │            └──────► [ I-BERT Quadratic erf ] ──► sat16 ──┤ (4 cycles/elem)
+            │                                                          │
+            │ (default: FAST_QUAD_MODE == 0)                           │
+            ▼                                                          │
+   ┌────────────────────────────────────┐                              │
+   │ Cubic u = (26145·x + 1169·x³) >>14 │──► Reg: r_u_neg (u < 0) ──┐  │
+   └────────────────┬───────────────────┘                           │  │
+                    │ clamp(|u|, 0, 4095)                           │  │
+                    ▼ (exp_req in S_CUBIC_U)                        │  │
+          ┌──────────────────┐                                      │  │
+          │ u_sfu_exp        │  (4 cycles)                          │  │
+          │ Q0.15 exp(-|u|)  │                                      │  │
+          └─────────┬────────┘                                      │  │
+                    │ exp_q15 + 32768  (= [0.5, 1.0) in Q0.16)      │  │
+                    ▼ (recip_req when exp_valid)                    │  │
+          ┌──────────────────┐                                      │  │
+          │ u_sfu_recip      │  (5 cycles)                          │  │
+          │ Q2.14 1/m (=σ|u|)│                                      │  │
+          └─────────┬────────┘                                      │  │
+                    │ recip_q14                                     ▼  │
+                    └───────────────────────►┌───────────────────────┐ │
+                                             │ r_u_neg ? 32768-recip │ │
+                                             │         : recip       │ │
+                                             └──────────┬────────────┘ │
+                                                        ▼              │
+                                              Reg: r_sig_q15 (Q0.15)   │
+                                                        │              │
+                                                        ▼              │
+                                 r_x ──► [ (x * sig + 16384) >>> 15 ]  │
+                                                        │              │
+                                                        ▼              │
+                                                  [ sat_i16 ] ─────────┴──► Reg: r_out ──► ACT_SRAM
+                                                                          (14 cycles/elem)
+*/
