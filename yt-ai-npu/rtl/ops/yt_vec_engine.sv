@@ -177,3 +177,64 @@ module yt_vec_engine
 endmodule
 
 `default_nettype wire
+
+
+/*
+File not strictly necessary for YT-AI, but useful for future features like new instructions
+Single threaded mini-calculator that reads numbers from ACT_SRAM,
+does simple math on them one item at a time, and writes back to ACT_SRAM
+
+  cmd_valid, cmd_flags[7:0], cmd_M/N/K/imm[15:0], cmd_src0/src1/dst[15:0]
+                                    │
+                                    ▼ (captured in S_IDLE)
+                  ┌───────────────────────────────────────┐
+                  │         Command Registers (FF)        │
+                  │ r_op[1:0], r_copy2d, r_rows, r_cols,  │
+                  │ r_src/dst_stride, r_src0/1, r_dst,    │
+                  │ r_scale[7:0], r_shift[4:0], r_total   │
+                  └───┬───────────────┬───────────────┬───┘
+                      │               │               │
+                      ▼               ▼               ▼
+   ┌──────────────────────┐   ┌──────────────┐   ┌───────────────────────────┐
+   │  5-State FSM (FF)    │   │ Counters(FF) │   │   Address Generator Mux   │
+   │ S_IDLE ─cmd_valid─►  │   │  r_idx[31:0] │   │ • S_RD0: src0 + off(1D/2D)│
+   │ S_RD0 ────────────►  ├──►│  r_row[15:0] ├──►│ • S_RD1: src1 + r_idx     │
+   │ S_RD1 ────────────►  │   │  r_col[15:0] │   │          (if need_src1)   │
+   │ S_WR ─!last_elem──┐  │   └──────┬───────┘   │ • S_WR : dst  + off(1D/2D)│
+   │   │               │  │          ▼           └─────────────┬─────────────┘
+   │   └─last_elem─►   │  │     last_elem                      │
+   │ S_DONE ─► S_IDLE  │  │   (stops loop)        act_rd_en    │ act_rd_addr[13:0]
+   │  ▲________________┘  │                       act_wr_en    │ act_wr_addr[13:0]
+   └──────────┬───────────┘                                    ▼
+       busy   │   done                           ┌──────────────────────────┐
+    (!=IDLE)  │  (==DONE)                        │  External ACT_SRAM       │
+              ▼                                  │  (16,384 x 16b Q7.8,     │
+        To Scoreboard                            │   1-cycle read latency)  │
+                                                 └───┬──────────────────▲───┘
+                                                     │ act_rd_data      │ act_wr_data
+                                                     │ (signed 16b)     │ (signed 16b)
+                                    ┌────────────────┴─────┐            │
+                                    │                      │            │
+                                    ▼ (in S_RD1)           │ (live in   │
+                             ┌────────────┐                │  S_WR)     │
+                             │ val_a (FF) │                │            │
+                             │ signed 16b │                │            │
+                             └─────┬──────┘                │            │
+                                   │                       │            │
+                  ┌────────────────┼───────────┬───────────┴─┐          │
+                  │                │           │             │          │
+                  ▼                ▼           ▼             ▼          │
+           ┌────────────┐   ┌────────────┐ ┌──────────┐  ┌────────┐     │
+           │  ADD (32b) │   │  MUL (32b) │ │SCALE/SHFT│  │ PASS   │     │
+           │ val_a + B  │   │(a*B+128)>>>│ │(a*r_scale│  │ val_a  │     │
+           │            │   │     8      │ │)>>>r_shft│  │(COPY2D │     │
+           └─────┬──────┘   └─────┬──────┘ └────┬─────┘  │& CLAMP)│     │
+                 │                │             │        └───┬────┘     │
+                 └────────────────┴──────┬──────┴────────────┘          │
+                                         ▼                              │
+                           ┌──────────────────────────┐                 │
+                           │   MUX (r_copy2d, r_op)   │                 │
+                           │   + saturate_i16 (clamp) │─────────────────┘
+                           └──────────────────────────┘
+                                     alu_out [15:0]
+*/
