@@ -273,6 +273,14 @@ endmodule
 `default_nettype wire
 
 /*
+Summary:
+When cmd_valid fires, yt_layernorm_engine latches the command settings and loops over each row of N Q7.8 activations in ACT_SRAM, 
+making two read passes to compute the row mean (sum >>> log2_n) and variance (sum((x - mean)²) >> log2_n). It adds a tiny 1 LSB epsilon, 
+normalizes the variance by factors of 4 so u_sfu_rsqrt can compute 1 / sqrt(var + ε) without lookup tables or division, and shifts the 
+answer back to r_inv_std_q12. In a third pass, it reads each element alongside its learned gamma and beta from PARAM_SRAM, calculates 
+clamp(((x - mean) * inv_std) * gamma + beta), writes the Q7.8 result back to ACT_SRAM, and pulses done after the final row.
+
+
   cmd_valid, cmd_rows/len/src/dst/pbase ──►┌──────────────────────────────────────┐
                                            │  FSM Controller (11 States)          │
                                            │  S_IDLE -> P1(RD/ACC) -> P2(RD/ACC)  │

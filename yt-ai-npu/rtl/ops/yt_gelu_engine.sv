@@ -215,6 +215,15 @@ endmodule
 `default_nettype wire
 
 /*
+Summary:
+On a `cmd_valid` pulse, loops through `M × N` elements (`r_idx = 0 .. r_total - 1`), 
+reading each signed `Q7.8` input `x` from `ACT_SRAM[cmd_src_base + r_idx]` (1-cycle read latency). 
+If `x >= +5.0` it outputs `x` directly and if `x <= -5.0` it outputs `0`; otherwise it computes 
+`u = 2√(2/π)(x + 0.044715x³)`, runs `u_sfu_exp` then `u_sfu_recip` (plus a sign flip if `u < 0`) 
+to get `sigmoid(u)` in `Q0.15`, and multiplies `x * sigmoid(u)` with rounding and 16-bit saturation. 
+Finally, it writes each result to `ACT_SRAM[cmd_dst_base + r_idx]`, advancing `r_idx` until the last 
+element is written and pulsing `done` for one clock cycle.
+
 
 FAST_QUAD_MODE: optional fast shortcut to computing exact sigmoid GELU inspired by I-BERT paper
   cmd_valid, cmd_rows, cmd_length, cmd_src_base, cmd_dst_base

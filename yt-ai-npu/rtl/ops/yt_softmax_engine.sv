@@ -292,6 +292,18 @@ endmodule
 /*
 Performing Softmax on the activations matrix!
 
+
+Summary:
+When u_ucode_decode pulses cmd_valid, yt_softmax_engine latches the row/column settings 
+and runs Pass 1, scanning each row of signed Q7.8 attention scores from ACT_SRAM 
+(ignoring any causally masked future columns) to find the row maximum r_max. In Pass 2, 
+it re-reads the row, computes exp(-clamp(r_max - score, 0, 4095)) via yt_sfu_exp 
+(forcing 0 for masked elements), saves those Q0.15 weights in its local u_exp_scratch SRAM, 
+and accumulates their total into r_sum. Finally, it bit-shifts r_sum into [32768..65535] to compute 
+1 / r_sum once via yt_sfu_recip, then in Pass 3 multiplies every saved weight by that reciprocal, 
+shifts back to Q0.15 probabilities (0..32767), writes them back to ACT_SRAM, and pulses done to u_scoreboard 
+once the last row finishes.
+
   cmd_valid, cmd_rows, cmd_length, cmd_src_base,
   cmd_dst_base, causal_mask_en, causal_base
                   │

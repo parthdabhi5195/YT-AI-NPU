@@ -156,6 +156,16 @@ endmodule
 this engine reads a token embedding from WGT_SRAM Bank 0 and a position embedding from Bank 1.
 Then we convert INT8 (WGT_SRAM) into Q7.8 (ACT_SRAM) 
 
+Summary:
+When `cmd_valid` fires, `yt_embed_engine` saves `cmd_length` (typically `512`) and `cmd_dst_base`, 
+then loops over 16-byte chunks (`beat_idx = 0..31`), overlapping reads to fetch one 128-bit `INT8` `WTE` 
+beat from `WGT_SRAM` Bank 0 and the matching `WPE` beat from Bank 1 into local buffers. Inside each chunk, 
+it steps through all 16 byte-pairs (`lane_idx = 0..15`), multiplying each signed `INT8` by its host dequant scale 
+(`wte_deq_u16`/`wpe_deq_u16`), shifting right by 8 to convert to `Q7.8`, adding and clamping the pair to `[-32768, 32767]`, 
+and writing the resulting `INT16` value into `ACT_SRAM[r_dst + beat_idx*16 + lane_idx]`. Once the final element is written, 
+it pulses `done` for one cycle and returns to `S_IDLE`.
+
+
 Literally all this file does:
 for beat in range(32):                     # 32 chunks of 16 numbers (= 512 total)
     wte_16 = WGT_SRAM_BANK0[beat]          # grab 16 INT8 word bytes     (1 tick to ask + 1 to catch)
